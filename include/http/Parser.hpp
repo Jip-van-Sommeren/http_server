@@ -1,3 +1,5 @@
+#pragma once
+
 #include <span>
 #include <expected>
 #include "Request.hpp"
@@ -25,6 +27,7 @@ enum class ParseError
     InvalidMethod,
     InvalidTarget,
     UnsupportedVersion,
+    InvalidPath,
     InvalidHeader,
     MissingHost,
     InvalidContentLength,
@@ -44,7 +47,7 @@ struct ParseResult
 
 enum class ParserState
 {
-    RequestLine,
+    RequestLine = 0,
     Headers,
     FixedBody,
     ChunkSize,
@@ -53,12 +56,6 @@ enum class ParserState
     Trailers,
     Complete,
     Error
-};
-
-struct ChunkedBody
-{
-    std::string body;
-    std::size_t bytesConsumed;
 };
 
 class HttpParser
@@ -76,11 +73,11 @@ private:
 
     Request request_;
 
-    std::size_t contentLength_ = 0;
-    std::size_t bodyBytesRead_ = 0;
+    std::size_t remaining_ = 0;
     std::size_t headerBytesRead_ = 0;
-    bool parse_request_line(std::string_view line);
+    ParseError error_ = ParseError::None;
+
+    std::expected<RequestLine, ParseError> parse_request_line(std::string_view line);
     std::expected<Header, ParseError> parse_header(std::string_view header);
-    std::expected<std::optional<ChunkedBody>, ParseError>
-    parse_chunked_body(std::string_view input);
+    ParseError finish_headers();
 };

@@ -12,6 +12,9 @@ std::string_view trim_ows(std::string_view value);
 constexpr bool is_tchar(unsigned char c);
 constexpr char ascii_tolower(char c) noexcept;
 
+constexpr std::size_t maxHeaderBytes = 64 * 1024;
+constexpr std::size_t maxBodyBytes = 10 * 1024 * 1024;
+
 bool iequals(std::string_view a, std::string_view b)
 {
     return std::ranges::equal(a, b, [](unsigned char x, unsigned char y)
@@ -231,42 +234,19 @@ parse_media_type(std::string_view value)
     return media_type;
 }
 
-std::optional<std::size_t> parse_chunk_size(std::string_view value)
+std::optional<std::size_t> parse_size(std::string_view value, int base)
 {
-    if (value.empty())
+    std::size_t size{};
+    const auto end = value.data() + value.size();
+    auto [ptr, ec] = std::from_chars(value.data(), end, size, base);
+    if (ec != std::errc{} || ptr != end)
         return std::nullopt;
-
-    std::string_view sizeToken = "1A";
-    std::size_t chunkSize{};
-
-    auto [ptr, ec] = std::from_chars(
-        sizeToken.data(),
-        sizeToken.data() + sizeToken.size(),
-        chunkSize,
-        16);
-
-    if (ec != std::errc{} || ptr != value.data() + value.size())
-        return std::nullopt;
-
-    return chunkSize;
+    return size;
 }
 
-std::optional<std::size_t> parse_content_length(std::string_view value)
+bool invalid_control(unsigned char c)
 {
-    if (value.empty())
-        return std::nullopt;
-
-    std::size_t length{};
-
-    auto [ptr, ec] = std::from_chars(
-        value.data(),
-        value.data() + value.size(),
-        length);
-
-    if (ec != std::errc{} || ptr != value.data() + value.size())
-        return std::nullopt;
-
-    return length;
+    return c < 0x20 || c == 0x7f;
 }
 
 std::string_view trim_ows(std::string_view value)
@@ -314,7 +294,8 @@ std::expected<Header, ParseError> HttpParser::parse_header(std::string_view head
         return std::unexpected(ParseError::InvalidHeader);
     }
     auto value = trim_ows(header.substr(pos + 1));
-    if (std::ranges::contains(request_.headers, header, &Header::name))
+    if (std::ranges::any_of(value, [](unsigned char c)
+                            { return c != '\t' && invalid_control(c); }))
     {
         return std::unexpected(ParseError::InvalidHeader);
     }
@@ -358,15 +339,17 @@ parse_target(std::string_view target)
     return {path, query};
 }
 
-bool HttpParser::parse_request_line(std::string_view line)
+std::expected<RequestLine, ParseError> HttpParser::parse_request_line(std::string_view line)
 {
 
     auto sections = line | std::views::split(' ');
     if (auto count = std::ranges::distance(sections); count != 3)
-        return false;
+        return std::unexpected(ParseError::InvalidRequestLine);
 
     auto it = sections.begin();
     auto end = sections.end();
+
+    RequestLine requestLine{};
 
     std::string_view methodToken, targetToken, versionToken;
 
@@ -375,273 +358,221 @@ bool HttpParser::parse_request_line(std::string_view line)
         methodToken = std::string_view(*it++);
         if (const auto method = get_method_from_string(methodToken); method != Method::Unknown)
         {
-            request_.method = method;
-            request_.methodToken = methodToken;
+            requestLine.method = method;
+            requestLine.methodToken = methodToken;
         }
         else
-            return false;
+            return std::unexpected(ParseError::InvalidMethod);
     }
 
     if (it != end)
     {
         targetToken = std::string_view(*it++);
-        if (targetToken.empty() || !targetToken.starts_with('/'))
+        if (!targetToken.starts_with('/') || targetToken.contains('#') ||
+            std::ranges::any_of(targetToken, invalid_control))
         {
             // for now only support origin-form
-            return false;
+            return std::unexpected(ParseError::InvalidTarget);
         }
-        request_.target = targetToken;
+        requestLine.target = targetToken;
         auto [path, query] = parse_target(targetToken);
-        request_.path = path;
-        request_.query = query;
+        if (path.empty())
+            return std::unexpected(ParseError::InvalidPath);
+        requestLine.path = path;
+        requestLine.query = query;
     }
 
     if (it != end)
     {
         versionToken = std::string_view(*it++);
-        if (const auto parsed_version = parse_version(versionToken); parsed_version)
-            request_.version = *parsed_version;
+        if (const auto parsed_version = parse_version(versionToken);
+            parsed_version && parsed_version->major == 1 && parsed_version->minor <= 1)
+            requestLine.version = *parsed_version;
         else
-            return false;
+            return std::unexpected(ParseError::UnsupportedVersion);
     }
 
-    return true;
+    return requestLine;
 }
 
 Request HttpParser::takeRequest()
 {
-    return request_;
+    return std::move(request_);
 }
+
 void HttpParser::reset()
 {
     state_ = ParserState::RequestLine;
-    request_ = Request{};
-
-    contentLength_ = 0;
-    bodyBytesRead_ = 0;
+    request_ = {};
+    remaining_ = 0;
+    headerBytesRead_ = 0;
+    error_ = ParseError::None;
 }
 
-std::expected<std::optional<ChunkedBody>, ParseError>
-HttpParser::parse_chunked_body(std::string_view input)
+ParseError HttpParser::finish_headers()
 {
-    std::string body;
-    const auto originalSize = input.size();
+    const bool http11 = request_.requestLine.version.minor == 1;
+    bool hasHost = false;
+    request_.metaData.keepAlive = http11;
 
-    constexpr std::size_t maxBodySize = 10 * 1024 * 1024;
-
-    constexpr auto error =
-        std::unexpected(ParseError::InvalidHeader);
-
-    while (true)
+    for (const auto &[name, value] : request_.headers)
     {
-        auto lineEnd = input.find("\r\n");
-
-        if (lineEnd == std::string_view::npos)
-            return std::nullopt;
-
-        auto sizeToken = input.substr(0, lineEnd);
-
-        // This initial implementation does not support
-        // chunk extensions.
-        if (sizeToken.empty())
-            return error;
-
-        std::size_t chunkSize{};
-
-        auto [ptr, ec] = std::from_chars(
-            sizeToken.data(),
-            sizeToken.data() + sizeToken.size(),
-            chunkSize,
-            16);
-
-        if (ec != std::errc{} ||
-            ptr != sizeToken.data() + sizeToken.size())
+        if (name == "host")
         {
-            return error;
+            if (hasHost || value.empty() || value.find_first_of(" \t,") != std::string::npos)
+                return ParseError::InvalidHeader;
+            hasHost = true;
         }
-
-        input.remove_prefix(lineEnd + 2);
-
-        // Last chunk.
-        if (chunkSize == 0)
+        else if (name == "content-length")
         {
-            // Parse optional trailer headers.
-            while (true)
-            {
-                auto trailerEnd = input.find("\r\n");
-
-                if (trailerEnd == std::string_view::npos)
-                    return std::nullopt;
-
-                if (trailerEnd == 0)
-                {
-                    input.remove_prefix(2);
-
-                    return ChunkedBody{
-                        std::move(body),
-                        originalSize - input.size()};
-                }
-
-                auto trailer = parse_header(
-                    input.substr(0, trailerEnd));
-
-                if (!trailer)
-                    return std::unexpected(trailer.error());
-
-                // Validate trailer fields before discarding them.
-                if (trailer->name == "content-length" ||
-                    trailer->name == "transfer-encoding" ||
-                    trailer->name == "host")
-                {
-                    return error;
-                }
-
-                input.remove_prefix(trailerEnd + 2);
-            }
+            if (request_.metaData.contentLength || !request_.metaData.transferEncodings.empty())
+                return ParseError::AmbiguousFraming;
+            auto size = parse_size(value, 10);
+            if (!size)
+                return ParseError::InvalidContentLength;
+            if (*size > maxBodyBytes)
+                return ParseError::BodyTooLarge;
+            request_.metaData.contentLength = *size;
         }
-
-        // Prevent overflow and excessive memory usage.
-        if (chunkSize > maxBodySize - body.size())
-            return error;
-
-        if (input.size() < chunkSize)
-            return std::nullopt;
-
-        if (input.size() - chunkSize < 2)
-            return std::nullopt;
-
-        if (input.substr(chunkSize, 2) != "\r\n")
-            return error;
-
-        body.append(input.substr(0, chunkSize));
-
-        input.remove_prefix(chunkSize + 2);
+        else if (name == "transfer-encoding")
+        {
+            if (request_.metaData.contentLength || !request_.metaData.transferEncodings.empty())
+                return ParseError::AmbiguousFraming;
+            if (!http11)
+                return ParseError::InvalidTransferEncoding;
+            auto encodings = parse_transfer_encoding(value);
+            if (!encodings)
+                return encodings.error();
+            if (encodings->size() != 1)
+                return ParseError::UnsupportedTransferEncoding;
+            request_.metaData.transferEncodings = std::move(*encodings);
+        }
+        else if (name == "connection")
+        {
+            for (auto token : value | std::views::split(','))
+                if (iequals(trim_ows(std::string_view(token)), "close"))
+                    request_.metaData.keepAlive = false;
+        }
     }
+
+    if (http11 && !hasHost)
+        return ParseError::MissingHost;
+
+    remaining_ = request_.metaData.contentLength.value_or(0);
+    if (!request_.metaData.transferEncodings.empty())
+        state_ = ParserState::ChunkSize;
+    else
+        state_ = remaining_ ? ParserState::FixedBody : ParserState::Complete;
+    return ParseError::None;
 }
 
 ParseResult HttpParser::parse(std::span<const char> data)
 {
-    if (data.empty())
-        return ParseResult{ParseStatus::Error, std::size_t{0}};
     std::string_view input(data.data(), data.size());
-
-    auto lineEnd = input.find("\r\n");
-    auto pos = input.find("\r\n\r\n");
-
-    if (lineEnd == std::string_view::npos ||
-        pos == std::string_view::npos)
+    std::size_t consumed = 0;
+    auto fail = [&](ParseError error)
     {
-        return {ParseStatus::NeedMoreData, 0, ParseError::None};
-    }
+        state_ = ParserState::Error;
+        error_ = error;
+        return ParseResult{ParseStatus::Error, consumed, error};
+    };
 
-    auto requestLine = input.substr(0, lineEnd);
-
-    auto head = pos == lineEnd
-                    ? std::string_view{}
-                    : input.substr(lineEnd + 2, pos - lineEnd - 2);
-
-    auto remaining = input.substr(pos + 4);
-
-    std::size_t bytes_consumed = pos + 4;
-
-    if (!parse_request_line(requestLine))
+    while (true)
     {
-        return {
-            ParseStatus::Error,
-            0,
-            ParseError::InvalidRequestLine};
-    }
+        if (state_ == ParserState::Complete)
+            return {ParseStatus::Complete, consumed};
+        if (state_ == ParserState::Error)
+            return {ParseStatus::Error, consumed, error_};
+        if (input.empty())
+            return {ParseStatus::NeedMoreData, consumed};
 
-    state_ = ParserState::Headers;
-
-    for (auto section : head | std::views::split(std::string_view{"\r\n"}))
-    {
-        auto header = parse_header(std::string_view(section));
-
-        if (!header)
-            return {ParseStatus::Error, 0, header.error()};
-
-        request_.headers.push_back(std::move(*header));
-    }
-
-    auto content_length_header_it = std::ranges::find(request_.headers, "content-length", &Header::name);
-
-    auto transfer_encoding_header_it = std::ranges::find(request_.headers, "transfer-encoding", &Header::name);
-
-    if (content_length_header_it != request_.headers.end() && transfer_encoding_header_it != request_.headers.end())
-    {
-        // not allowed
-        return {ParseStatus::Error, 0, ParseError::InvalidHeader};
-    }
-
-    if (content_length_header_it != request_.headers.end())
-    {
-        auto contentLength =
-            parse_content_length(content_length_header_it->value);
-
-        if (!contentLength)
+        if (state_ == ParserState::FixedBody || state_ == ParserState::ChunkData)
         {
-            return {
-                ParseStatus::Error,
-                0,
-                ParseError::InvalidHeader};
+            const auto count = std::min(remaining_, input.size());
+            request_.body.append(input.substr(0, count));
+            input.remove_prefix(count);
+            consumed += count;
+            remaining_ -= count;
+            if (!remaining_)
+                state_ = state_ == ParserState::FixedBody ? ParserState::Complete
+                                                          : ParserState::ChunkDataEnd;
+            continue;
         }
 
-        request_.metaData.contentLength = *contentLength;
-
-        if (remaining.size() < *contentLength)
+        if (state_ == ParserState::ChunkDataEnd)
         {
-            return {
-                ParseStatus::NeedMoreData,
-                0,
-                ParseError::None};
+            if (input.front() != '\r' || (input.size() >= 2 && input[1] != '\n'))
+                return fail(ParseError::InvalidTransferEncoding);
+            if (input.size() < 2)
+                return {ParseStatus::NeedMoreData, consumed};
+            input.remove_prefix(2);
+            consumed += 2;
+            state_ = ParserState::ChunkSize;
+            continue;
         }
 
-        request_.body = remaining.substr(0, *contentLength);
-        bytes_consumed += *contentLength;
+        // Leave incomplete lines in the caller's buffer, including a split CRLF.
+        const auto end = input.find("\r\n");
+        const auto limit = state_ == ParserState::ChunkSize ? maxHeaderBytes
+                                                           : maxHeaderBytes - headerBytesRead_;
+        if ((end == input.npos ? input.size() : end + 2) > limit)
+            return fail(ParseError::HeadersTooLarge);
+        if (end == input.npos)
+            return {ParseStatus::NeedMoreData, consumed};
 
-        return {
-            ParseStatus::Complete,
-            bytes_consumed,
-            ParseError::None};
-    }
-    if (transfer_encoding_header_it != request_.headers.end())
-    {
-        auto encodings = parse_transfer_encoding(
-            transfer_encoding_header_it->value);
+        const auto line = input.substr(0, end);
+        if (state_ == ParserState::RequestLine || state_ == ParserState::Headers ||
+            state_ == ParserState::Trailers)
+            headerBytesRead_ += end + 2;
 
-        if (!encodings)
-            return {ParseStatus::Error, 0, encodings.error()};
-
-        request_.metaData.transferEncodings = std::move(*encodings);
-
-        // Currently only support plain chunked encoding.
-        const auto &codings = request_.metaData.transferEncodings;
-
-        if (codings.size() != 1 ||
-            codings.front() != TransferEncoding::Chunked)
+        switch (state_)
         {
-            // TODO: UnsupportedTransferEncoding (501).
-            return {ParseStatus::Error, 0, ParseError::InvalidHeader};
+        case ParserState::RequestLine:
+        {
+            auto result = parse_request_line(line);
+            if (!result)
+                return fail(result.error());
+            request_.requestLine = std::move(*result);
+            state_ = ParserState::Headers;
+            break;
+        }
+        case ParserState::Headers:
+        case ParserState::Trailers:
+        {
+            if (line.empty())
+            {
+                if (state_ == ParserState::Trailers)
+                    state_ = ParserState::Complete;
+                else if (auto error = finish_headers(); error != ParseError::None)
+                    return fail(error);
+                break;
+            }
+            auto header = parse_header(line);
+            if (!header)
+                return fail(header.error());
+            if (state_ == ParserState::Headers)
+                request_.headers.push_back(std::move(*header));
+            else if (header->name == "host" || header->name == "content-length" ||
+                     header->name == "transfer-encoding")
+                return fail(ParseError::InvalidTransferEncoding);
+            break;
+        }
+        case ParserState::ChunkSize:
+        {
+            auto size = parse_size(line, 16);
+            if (!size)
+                return fail(ParseError::InvalidTransferEncoding);
+            if (*size > maxBodyBytes - request_.body.size())
+                return fail(ParseError::BodyTooLarge);
+            remaining_ = *size;
+            state_ = remaining_ ? ParserState::ChunkData : ParserState::Trailers;
+            break;
+        }
+        default:
+            return fail(ParseError::InvalidRequestLine);
         }
 
-        auto chunked = parse_chunked_body(remaining);
-
-        if (!chunked)
-            return {ParseStatus::Error, 0, chunked.error()};
-
-        if (!chunked->has_value())
-            return {ParseStatus::NeedMoreData, 0, ParseError::None};
-
-        auto &result = chunked->value();
-
-        request_.body = std::move(result.body);
-        bytes_consumed += result.bytesConsumed;
-
-        return {
-            ParseStatus::Complete,
-            bytes_consumed,
-            ParseError::None};
+        input.remove_prefix(end + 2);
+        consumed += end + 2;
     }
-    return {ParseStatus::Complete, bytes_consumed, ParseError::None};
 }

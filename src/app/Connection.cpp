@@ -10,6 +10,9 @@ Connection::Connection(Socket socket, Router &router)
 
 void Connection::on_readable()
 {
+    if (closeAfterWrite_)
+        return;
+
     char buffer[8192];
 
     auto received = ::recv(

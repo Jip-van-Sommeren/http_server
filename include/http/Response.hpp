@@ -26,11 +26,14 @@ enum class StatusCode
     ProxyAuthenticationRequired = 407,
     RequestTimeOut = 408,
     Conflict = 409,
+    ContentTooLarge = 413,
+    RequestHeaderFieldsTooLarge = 431,
     InternalServerError = 500,
     NotImplemented = 501,
     BadGateWay = 502,
     ServiceUnavailable = 503,
     GatewayTimeout = 504,
+    HTTPVersionNotSupported = 505
 };
 
 struct ResponseMetadata

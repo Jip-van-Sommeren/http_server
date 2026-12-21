@@ -27,6 +27,8 @@ const std::unordered_map<StatusCode, std::string_view> statusMap = {
     {StatusCode::ProxyAuthenticationRequired, "Proxy Authentication Required"},
     {StatusCode::RequestTimeOut, "Request Timeout"},
     {StatusCode::Conflict, "Conflict"},
+    {StatusCode::ContentTooLarge, "Content Too Large"},
+    {StatusCode::RequestHeaderFieldsTooLarge, "Request Header Fields Too Large"},
 
     // 5xx - Server Error
     {StatusCode::InternalServerError, "Internal Server Error"},
@@ -34,7 +36,7 @@ const std::unordered_map<StatusCode, std::string_view> statusMap = {
     {StatusCode::BadGateWay, "Bad Gateway"},
     {StatusCode::ServiceUnavailable, "Service Unavailable"},
     {StatusCode::GatewayTimeout, "Gateway Timeout"},
-};
+    {StatusCode::HTTPVersionNotSupported, "HTTP Version Not Supported"}};
 
 std::string_view reasonPhrase(StatusCode status)
 {

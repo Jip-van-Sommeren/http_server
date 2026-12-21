@@ -50,11 +50,11 @@ void Buffer::compact()
 
 std::size_t Buffer::size() const
 {
-    return storage_.size();
+    return storage_.size() - readOffset_;
 }
 bool Buffer::empty() const
 {
-    return storage_.empty();
+    return size() == 0;
 }
 
 Buffer::Buffer(Buffer &&other) noexcept

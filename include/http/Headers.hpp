@@ -46,6 +46,8 @@ struct Header
 {
     std::string name;
     std::string value;
+
+    std::size_t size() const noexcept;
 };
 
 using Headers = std::vector<Header>;

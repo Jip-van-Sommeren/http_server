@@ -35,7 +35,7 @@ std::string Router::allowedMethods(
 
 Response Router::dispatch(const Request &request) const
 {
-    auto route = routes_.find(request.path);
+    auto route = routes_.find(request.requestLine.path);
 
     if (route == routes_.end())
     {
@@ -49,10 +49,10 @@ Response Router::dispatch(const Request &request) const
 
     const auto &handlers = route->second;
 
-    auto handler = handlers.find(request.method);
+    auto handler = handlers.find(request.requestLine.method);
 
     if (handler == handlers.end() &&
-        request.method == Method::Head)
+        request.requestLine.method == Method::Head)
     {
         handler = handlers.find(Method::Get);
     }

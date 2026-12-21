@@ -29,16 +29,19 @@ struct RequestMetadata
     bool keepAlive = true;
 };
 
-struct Request
+struct RequestLine
 {
     Method method;
     std::string methodToken;
-
     std::string target;
     std::string path;
     std::optional<std::string> query;
-
     HttpVersion version;
+};
+
+struct Request
+{
+    RequestLine requestLine;
     Headers headers;
     RequestMetadata metaData;
 

@@ -11,16 +11,63 @@ HttpSession::HttpSession(Connection &connection, Router &router)
 {
 }
 
+constexpr StatusCode status_from_parse_error(ParseError error) noexcept
+{
+    switch (error)
+    {
+    case ParseError::InvalidRequestLine:
+    case ParseError::InvalidMethod:
+    case ParseError::InvalidTarget:
+    case ParseError::InvalidPath:
+    case ParseError::InvalidHeader:
+    case ParseError::MissingHost:
+    case ParseError::InvalidContentLength:
+    case ParseError::AmbiguousFraming:
+    case ParseError::InvalidTransferEncoding:
+        return StatusCode::BadRequest;
+
+    case ParseError::UnsupportedVersion:
+        return StatusCode::HTTPVersionNotSupported;
+
+    case ParseError::UnsupportedTransferEncoding:
+        return StatusCode::NotImplemented;
+
+    case ParseError::HeadersTooLarge:
+        return StatusCode::RequestHeaderFieldsTooLarge;
+
+    case ParseError::BodyTooLarge:
+        return StatusCode::ContentTooLarge;
+
+    case ParseError::None:
+        return StatusCode::InternalServerError;
+    }
+
+    std::unreachable();
+}
+
 void HttpSession::handleParseError(ParseError error)
 {
-    std::println("{}", static_cast<int>(error));
+    const auto status = status_from_parse_error(error);
+
+    Response response{
+        .version = {1, 1},
+        .status = status,
+        .headers = {{"Content-Type", "text/plain"}},
+        .metaData = {},
+        .body = std::string{reasonPhrase(status)}};
+
+    response.metaData.keepAlive = false;
+    response.metaData.contentLength = response.body.size();
+
+    connection_.queue_write(
+        HttpSerializer::serialize(response));
 }
 
 void HttpSession::prepareResponse(
     Response &response,
     const Request &request)
 {
-    response.version = request.version;
+    response.version = request.requestLine.version;
 
     response.metaData.keepAlive =
         request.metaData.keepAlive &&
@@ -34,11 +81,11 @@ void HttpSession::prepareResponse(
         status == 304;
 
     const bool successfulConnect =
-        request.method == Method::Connect &&
+        request.requestLine.method == Method::Connect &&
         status >= 200 && status < 300;
 
     response.metaData.sendBody =
-        request.method != Method::Head &&
+        request.requestLine.method != Method::Head &&
         !bodyForbidden &&
         !successfulConnect;
 

@@ -46,7 +46,14 @@ add_executable(http_server
 
 http_server_configure_target(http_server PRIVATE)
 
-
-
-
-
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(parser_tests
+        tests/Parser.cpp
+        src/app/Buffer.cpp
+        src/http/Parser.cpp
+        src/http/Request.cpp
+    )
+    http_server_configure_target(parser_tests PRIVATE)
+    add_test(NAME parser COMMAND parser_tests)
+endif()
